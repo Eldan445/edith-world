@@ -1,6 +1,5 @@
 ﻿import gc
 import io
-import math
 import os
 import secrets
 import numpy as np
@@ -18,9 +17,8 @@ from edith_language import EDITHLanguageCortex
 
 torch.set_num_threads(2)
 
-app = FastAPI(title="EDITH Dual-Cortex Multimodal Assistant API", version="2.1.0")
+app = FastAPI(title="EDITH Dual-Cortex Multimodal Assistant API", version="2.2.0")
 
-# Clean CORS policy for Flutter Web / Chrome without credential conflicts
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -49,7 +47,7 @@ TOKENIZER_PATH = os.getenv("EDITH_TOKENIZER", "edith_tokenizer.json")
 
 def get_stage_name(world_steps: int, lang_steps: int) -> str:
     if lang_steps > 0:
-        return f"EDITH v2.1 • Dual-Cortex ({world_steps:,} Earth + {lang_steps:,} Lang)"
+        return f"EDITH v2.2 • Dual-Cortex ({world_steps:,} Earth + {lang_steps:,} Lang)"
     return f"EDITH v1 • World Core ({world_steps:,} Earth steps)"
 
 
@@ -78,6 +76,11 @@ if os.path.exists(DEPLOY_CKPT_PATH):
         lang_brain.load_state_dict(lang_state)
         lang_trained_steps = int(ckpt.get("lang_steps", 0))
         del lang_state
+
+        # Quantize linear layers to INT8 to fit safely inside Render's 512 MB RAM cap
+        lang_brain = torch.ao.quantization.quantize_dynamic(
+            lang_brain, {torch.nn.Linear}, dtype=torch.qint8
+        )
 
     del ckpt
     gc.collect()
@@ -114,15 +117,10 @@ def verify_api_key(x_api_key: str = Header(..., alias="X-API-Key")) -> str:
 
 
 def inspect_attachment(filename: str, content_type: str, raw_bytes: bytes) -> tuple[str, list[float]]:
-    """
-    Extracts sensory features from images, videos, and documents/code
-    and maps them into EDITH's 24-dim observation vector + text context.
-    """
     ext = os.path.splitext(filename.lower())[1]
     size_kb = len(raw_bytes) / 1024.0
     obs = [0.65] * 24
 
-    # 1. Image Sensory Perception
     if content_type.startswith("image/") or ext in {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}:
         img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
         w, h = img.size
@@ -143,7 +141,7 @@ def inspect_attachment(filename: str, content_type: str, raw_bytes: bytes) -> tu
         obs[0] = round(luminance, 3)
         obs[1] = round(min(1.0, contrast), 3)
         obs[2] = round((r_mean + b_mean) / 2.0, 3)
-        obs[6] = 1.0 if luminance > 0.45 else 0.0  # Day/night visual cue
+        obs[6] = 1.0 if luminance > 0.45 else 0.0
 
         summary = (
             f"[Image: {filename} | {w}x{h}px | Brightness: {luminance*100:.0f}% | "
@@ -151,7 +149,6 @@ def inspect_attachment(filename: str, content_type: str, raw_bytes: bytes) -> tu
         )
         return summary, obs
 
-    # 2. Video Temporal Stream Perception
     if content_type.startswith("video/") or ext in {".mp4", ".mov", ".webm", ".avi", ".mkv"}:
         arr = np.frombuffer(raw_bytes[:512_000], dtype=np.uint8).astype(np.float32) / 255.0
         temporal_variance = float(np.std(arr)) if arr.size > 0 else 0.25
@@ -166,7 +163,6 @@ def inspect_attachment(filename: str, content_type: str, raw_bytes: bytes) -> tu
         )
         return summary, obs
 
-    # 3. PDF & Text/Code File Inspection
     extracted_text = ""
     if ext == ".pdf" or content_type == "application/pdf":
         reader = PdfReader(io.BytesIO(raw_bytes))
@@ -207,14 +203,14 @@ def _run_world_step(session_id: str, observation: list[float]):
     return telemetry, next_hx
 
 
-def _generate_assistant_reply(user_prompt: str, next_hx: torch.Tensor, max_tokens: int = 72, temperature: float = 0.7) -> str:
+def _generate_assistant_reply(user_prompt: str, next_hx: torch.Tensor, max_tokens: int = 64, temperature: float = 0.7) -> str:
     if tokenizer is None or lang_trained_steps == 0:
         return "Language cortex offline. Check edith_v2_deploy.pt and edith_tokenizer.json."
 
     formatted = f"<|user|>\n{user_prompt}\n<|edith|>\n"
     input_ids = torch.tensor([tokenizer.encode(formatted).ids], dtype=torch.long, device=DEVICE)
-    input_ids = input_ids[:, -260:]
-    clamped_tokens = max(16, min(max_tokens, 96))
+    input_ids = input_ids[:, -220:]
+    clamped_tokens = max(16, min(max_tokens, 80))
 
     out_ids = lang_brain.generate(
         input_ids,
@@ -238,7 +234,7 @@ class ChatRequest(BaseModel):
     session_id: str = "default"
     messages: list[ChatMessage]
     observation: list[float] | None = None
-    max_tokens: int = 72
+    max_tokens: int = 64
     temperature: float = 0.7
 
 
@@ -276,7 +272,7 @@ def edith_chat(req: ChatRequest):
     reply_text = _generate_assistant_reply(user_prompt, next_hx, req.max_tokens, req.temperature)
     return {
         "object": "chat.completion",
-        "model": "edith-dual-cortex-v2.1",
+        "model": "edith-dual-cortex-v2.2",
         "choices": [{"index": 0, "message": {"role": "assistant", "content": reply_text}}],
         "telemetry": telemetry,
     }
@@ -286,7 +282,7 @@ def edith_chat(req: ChatRequest):
 async def edith_multimodal(
     session_id: str = Form("default"),
     prompt: str = Form("Analyze the attached media or file."),
-    max_tokens: int = Form(72),
+    max_tokens: int = Form(64),
     temperature: float = Form(0.7),
     files: list[UploadFile] = File(default=[]),
     _: str = Depends(verify_api_key),
@@ -308,7 +304,7 @@ async def edith_multimodal(
     reply_text = _generate_assistant_reply(enriched_prompt, next_hx, max_tokens, temperature)
     return {
         "object": "chat.completion",
-        "model": "edith-dual-cortex-v2.1",
+        "model": "edith-dual-cortex-v2.2",
         "choices": [{"index": 0, "message": {"role": "assistant", "content": reply_text}}],
         "attachments_analyzed": [s.splitlines()[0] for s in attachment_summaries],
         "telemetry": telemetry,
