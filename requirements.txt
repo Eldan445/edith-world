@@ -2,6 +2,9 @@
 torch
 numpy
 tokenizers
+pillow
+pypdf
+python-multipart
 fastapi>=0.167.0
 uvicorn>=0.56.0
 pydantic

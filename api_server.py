@@ -1,24 +1,43 @@
 ﻿import gc
+import io
+import math
 import os
 import secrets
+import numpy as np
 import torch
-from fastapi import FastAPI, Header, HTTPException, Depends
+from PIL import Image, ImageStat
+from pypdf import PdfReader
+from fastapi import FastAPI, Header, HTTPException, Depends, UploadFile, File, Form, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from tokenizers import Tokenizer
 
 from edith_brain import EDITHBrain
 from edith_language import EDITHLanguageCortex
 
-app = FastAPI(title="EDITH Dual-Cortex World & AI-Specialist API", version="2.0.0")
+torch.set_num_threads(2)
 
+app = FastAPI(title="EDITH Dual-Cortex Multimodal Assistant API", version="2.1.0")
+
+# Clean CORS policy for Flutter Web / Chrome without credential conflicts
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    return JSONResponse(
+        status_code=500,
+        content={"detail": f"EDITH neural core error: {str(exc)}"},
+        headers={"Access-Control-Allow-Origin": "*"},
+    )
+
 
 RAW_KEYS = os.getenv("EDITH_API_KEYS", "edith_live_dev_key_12345")
 VALID_API_KEYS = {k.strip() for k in RAW_KEYS.split(",") if k.strip()}
@@ -30,10 +49,8 @@ TOKENIZER_PATH = os.getenv("EDITH_TOKENIZER", "edith_tokenizer.json")
 
 def get_stage_name(world_steps: int, lang_steps: int) -> str:
     if lang_steps > 0:
-        return f"Stage 4: Dual-Cortex AI Specialist ({world_steps:,} Earth + {lang_steps:,} Lang steps)"
-    if world_steps < 250_000:
-        return "Stage 1: Sensory-Motor Awakening"
-    return "Stage 2: Strategic Survival & Weather Adaptation"
+        return f"EDITH v2.1 • Dual-Cortex ({world_steps:,} Earth + {lang_steps:,} Lang)"
+    return f"EDITH v1 • World Core ({world_steps:,} Earth steps)"
 
 
 world_brain = EDITHBrain(obs_dim=24, action_dim=7).to(DEVICE)
@@ -96,42 +113,73 @@ def verify_api_key(x_api_key: str = Header(..., alias="X-API-Key")) -> str:
     return x_api_key
 
 
-class TelemetryRequest(BaseModel):
-    session_id: str = "default"
-    observation: list[float]
+def inspect_attachment(filename: str, content_type: str, raw_bytes: bytes) -> tuple[str, list[float]]:
+    """
+    Extracts sensory features from images, videos, and documents/code
+    and maps them into EDITH's 24-dim observation vector + text context.
+    """
+    ext = os.path.splitext(filename.lower())[1]
+    size_kb = len(raw_bytes) / 1024.0
+    obs = [0.65] * 24
 
+    # 1. Image Sensory Perception
+    if content_type.startswith("image/") or ext in {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}:
+        img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+        w, h = img.size
+        stat = ImageStat.Stat(img)
+        r_mean, g_mean, b_mean = [c / 255.0 for c in stat.mean]
+        r_std, g_std, b_std = [c / 128.0 for c in stat.stddev]
+        luminance = 0.299 * r_mean + 0.587 * g_mean + 0.114 * b_mean
+        contrast = (r_std + g_std + b_std) / 3.0
 
-class ChatMessage(BaseModel):
-    role: str
-    content: str
+        dominant = "balanced"
+        if r_mean > g_mean + 0.08 and r_mean > b_mean + 0.08:
+            dominant = "warm red/amber"
+        elif g_mean > r_mean + 0.08 and g_mean > b_mean + 0.08:
+            dominant = "natural green"
+        elif b_mean > r_mean + 0.08 and b_mean > g_mean + 0.08:
+            dominant = "cool blue/cyan"
 
+        obs[0] = round(luminance, 3)
+        obs[1] = round(min(1.0, contrast), 3)
+        obs[2] = round((r_mean + b_mean) / 2.0, 3)
+        obs[6] = 1.0 if luminance > 0.45 else 0.0  # Day/night visual cue
 
-class ChatRequest(BaseModel):
-    session_id: str = "default"
-    messages: list[ChatMessage]
-    observation: list[float] | None = None
-    max_tokens: int = 140
-    temperature: float = 0.7
+        summary = (
+            f"[Image: {filename} | {w}x{h}px | Brightness: {luminance*100:.0f}% | "
+            f"Contrast: {contrast*100:.0f}% | Tone: {dominant}]"
+        )
+        return summary, obs
 
+    # 2. Video Temporal Stream Perception
+    if content_type.startswith("video/") or ext in {".mp4", ".mov", ".webm", ".avi", ".mkv"}:
+        arr = np.frombuffer(raw_bytes[:512_000], dtype=np.uint8).astype(np.float32) / 255.0
+        temporal_variance = float(np.std(arr)) if arr.size > 0 else 0.25
+        mean_signal = float(np.mean(arr)) if arr.size > 0 else 0.50
+        obs[0] = round(mean_signal, 3)
+        obs[4] = round(min(2.0, temporal_variance * 3.0), 3)
+        obs[5] = round(min(2.0, size_kb / 2048.0), 3)
 
-@app.get("/")
-@app.get("/health")
-def health():
-    return {
-        "status": "online",
-        "agent": "EDITH",
-        "world_steps": world_trained_steps,
-        "trained_steps": world_trained_steps,
-        "lang_steps": lang_trained_steps,
-        "language_cortex_active": tokenizer is not None and lang_trained_steps > 0,
-        "evolution_stage": get_stage_name(world_trained_steps, lang_trained_steps),
-    }
+        summary = (
+            f"[Video Stream: {filename} | Size: {size_kb/1024:.2f} MB | "
+            f"Temporal Motion Activity: {temporal_variance*100:.1f}%]"
+        )
+        return summary, obs
 
+    # 3. PDF & Text/Code File Inspection
+    extracted_text = ""
+    if ext == ".pdf" or content_type == "application/pdf":
+        reader = PdfReader(io.BytesIO(raw_bytes))
+        pages = [p.extract_text() or "" for p in reader.pages[:4]]
+        extracted_text = "\n".join(pages).strip()
+        summary = f"[PDF Document: {filename} ({len(reader.pages)} pages)]\n{extracted_text[:900]}"
+    else:
+        extracted_text = raw_bytes.decode("utf-8", errors="replace").strip()
+        summary = f"[File: {filename} ({size_kb:.1f} KB)]\n{extracted_text[:900]}"
 
-@app.post("/v1/edith/reset", dependencies=[Depends(verify_api_key)])
-def reset_session(session_id: str = "default"):
-    SESSION_MEMORY.pop(session_id, None)
-    return {"status": "reset", "session_id": session_id}
+    obs[0] = 0.85
+    obs[7] = min(1.0, len(extracted_text) / 2000.0)
+    return summary, obs
 
 
 def _run_world_step(session_id: str, observation: list[float]):
@@ -159,52 +207,109 @@ def _run_world_step(session_id: str, observation: list[float]):
     return telemetry, next_hx
 
 
-@app.post("/v1/edith/step", dependencies=[Depends(verify_api_key)])
-def edith_step(req: TelemetryRequest):
-    if len(req.observation) != 24:
-        raise HTTPException(status_code=400, detail="Observation must contain exactly 24 floats.")
-    telemetry, _ = _run_world_step(req.session_id, req.observation)
-    return telemetry
+def _generate_assistant_reply(user_prompt: str, next_hx: torch.Tensor, max_tokens: int = 72, temperature: float = 0.7) -> str:
+    if tokenizer is None or lang_trained_steps == 0:
+        return "Language cortex offline. Check edith_v2_deploy.pt and edith_tokenizer.json."
+
+    formatted = f"<|user|>\n{user_prompt}\n<|edith|>\n"
+    input_ids = torch.tensor([tokenizer.encode(formatted).ids], dtype=torch.long, device=DEVICE)
+    input_ids = input_ids[:, -260:]
+    clamped_tokens = max(16, min(max_tokens, 96))
+
+    out_ids = lang_brain.generate(
+        input_ids,
+        world_hx=next_hx,
+        max_new_tokens=clamped_tokens,
+        temperature=temperature,
+        top_k=40,
+        eos_token_id=3,
+    )
+    new_tokens = out_ids[0, input_ids.shape[1]:].tolist()
+    reply = tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
+    return reply if reply else "Telemetry processed. Standing by for your next instruction."
+
+
+class ChatMessage(BaseModel):
+    role: str
+    content: str
+
+
+class ChatRequest(BaseModel):
+    session_id: str = "default"
+    messages: list[ChatMessage]
+    observation: list[float] | None = None
+    max_tokens: int = 72
+    temperature: float = 0.7
+
+
+@app.get("/")
+@app.get("/health")
+def health():
+    return {
+        "status": "online",
+        "agent": "EDITH",
+        "world_steps": world_trained_steps,
+        "trained_steps": world_trained_steps,
+        "lang_steps": lang_trained_steps,
+        "language_cortex_active": tokenizer is not None and lang_trained_steps > 0,
+        "evolution_stage": get_stage_name(world_trained_steps, lang_trained_steps),
+    }
+
+
+@app.post("/v1/edith/reset", dependencies=[Depends(verify_api_key)])
+def reset_session(session_id: str = "default"):
+    SESSION_MEMORY.pop(session_id, None)
+    return {"status": "reset", "session_id": session_id}
 
 
 @app.post("/v1/chat/completions", dependencies=[Depends(verify_api_key)])
 def edith_chat(req: ChatRequest):
-    obs = req.observation if req.observation and len(req.observation) == 24 else [0.5] * 24
+    obs = req.observation if req.observation and len(req.observation) == 24 else [0.75] * 24
     telemetry, next_hx = _run_world_step(req.session_id, obs)
 
-    user_prompt = ""
+    user_prompt = "Hello EDITH"
     for msg in reversed(req.messages):
         if msg.role == "user" and msg.content.strip():
             user_prompt = msg.content.strip()
             break
 
-    if tokenizer is not None and lang_trained_steps > 0 and user_prompt:
-        formatted = f"<|user|>\n{user_prompt}\n<|edith|>\n"
-        input_ids = torch.tensor([tokenizer.encode(formatted).ids], dtype=torch.long, device=DEVICE)
-        input_ids = input_ids[:, -320:]
-        max_new = max(16, min(req.max_tokens, 220))
-
-        out_ids = lang_brain.generate(
-            input_ids,
-            world_hx=next_hx,
-            max_new_tokens=max_new,
-            temperature=req.temperature,
-            top_k=40,
-            eos_token_id=3,
-        )
-        new_tokens = out_ids[0, input_ids.shape[1]:].tolist()
-        reply_text = tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
-        if not reply_text:
-            reply_text = f"[{telemetry['emergent_symbol']} • {telemetry['emergent_meaning']}]"
-    else:
-        reply_text = (
-            f"[{telemetry['emergent_symbol']} | {telemetry['emergent_meaning']}]\n"
-            f"Action: {telemetry['action_name']}"
-        )
-
+    reply_text = _generate_assistant_reply(user_prompt, next_hx, req.max_tokens, req.temperature)
     return {
         "object": "chat.completion",
-        "model": "edith-dual-cortex-v2",
+        "model": "edith-dual-cortex-v2.1",
         "choices": [{"index": 0, "message": {"role": "assistant", "content": reply_text}}],
+        "telemetry": telemetry,
+    }
+
+
+@app.post("/v1/chat/multimodal", dependencies=[Depends(verify_api_key)])
+async def edith_multimodal(
+    session_id: str = Form("default"),
+    prompt: str = Form("Analyze the attached media or file."),
+    max_tokens: int = Form(72),
+    temperature: float = Form(0.7),
+    files: list[UploadFile] = File(default=[]),
+    _: str = Depends(verify_api_key),
+):
+    attachment_summaries = []
+    combined_obs = [0.75] * 24
+
+    for f in files:
+        raw = await f.read()
+        summary, obs = inspect_attachment(f.filename or "attachment", f.content_type or "", raw)
+        attachment_summaries.append(summary)
+        combined_obs = obs
+
+    telemetry, next_hx = _run_world_step(session_id, combined_obs)
+    enriched_prompt = prompt.strip()
+    if attachment_summaries:
+        enriched_prompt = f"{enriched_prompt}\n\nAttached Context:\n" + "\n".join(attachment_summaries)
+
+    reply_text = _generate_assistant_reply(enriched_prompt, next_hx, max_tokens, temperature)
+    return {
+        "object": "chat.completion",
+        "model": "edith-dual-cortex-v2.1",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": reply_text}}],
+        "attachments_analyzed": [s.splitlines()[0] for s in attachment_summaries],
         "telemetry": telemetry,
     }
