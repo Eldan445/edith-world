@@ -76,17 +76,19 @@ if os.path.exists(DEPLOY_CKPT_PATH):
 
     if "lang_model_state" in ckpt:
         raw_lang = ckpt["lang_model_state"]
-        for name, _ in list(lang_brain.named_parameters()):
-            if name in raw_lang:
-                tensor_cpu = raw_lang[name].detach().to(device=DEVICE, dtype=torch.float32)
+        for name, _ in list(lang_brain.named_parameters(remove_duplicate=False)):
+            src_key = name if name in raw_lang else ("tok_emb.weight" if name == "lm_head.weight" else None)
+            if src_key and src_key in raw_lang:
+                tensor_cpu = raw_lang[src_key].detach().to(device=DEVICE, dtype=torch.float32)
                 parts = name.split(".")
                 mod = lang_brain
                 for p in parts[:-1]:
                     mod = getattr(mod, p)
                 setattr(mod, parts[-1], torch.nn.Parameter(tensor_cpu, requires_grad=False))
 
-        # Share embedding and output projection weights to save ~17 MB RAM
-        lang_brain.tok_emb.weight = lang_brain.lm_head.weight
+        # Tie lm_head to the loaded CPU tok_emb.weight and free the duplicate tensor
+        lang_brain.lm_head.weight = lang_brain.tok_emb.weight
+        assert not any(p.is_meta for p in lang_brain.parameters()), "Meta parameter remained!"
         cos, sin = precompute_rope_freqs(512 // 8, 256 + 8)
         lang_brain.rope_cos = cos.to(DEVICE)
         lang_brain.rope_sin = sin.to(DEVICE)
@@ -343,3 +345,4 @@ async def edith_multimodal(
         "attachments_analyzed": [s.splitlines()[0] for s in attachment_summaries],
         "telemetry": telemetry,
     }
+
