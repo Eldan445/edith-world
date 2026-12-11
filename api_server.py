@@ -1,11 +1,13 @@
 ﻿import gc
 import io
+import math
 import os
 import secrets
-import numpy as np
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+
 import torch
-from PIL import Image, ImageStat
-from pypdf import PdfReader
 from fastapi import FastAPI, Header, HTTPException, Depends, UploadFile, File, Form, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -13,11 +15,11 @@ from pydantic import BaseModel
 from tokenizers import Tokenizer
 
 from edith_brain import EDITHBrain
-from edith_language import EDITHLanguageCortex
+from edith_language import EDITHLanguageCortex, precompute_rope_freqs
 
-torch.set_num_threads(2)
+torch.set_num_threads(1)
 
-app = FastAPI(title="EDITH Dual-Cortex Multimodal Assistant API", version="2.2.0")
+app = FastAPI(title="EDITH Dual-Cortex Multimodal Assistant API", version="2.3.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -47,15 +49,16 @@ TOKENIZER_PATH = os.getenv("EDITH_TOKENIZER", "edith_tokenizer.json")
 
 def get_stage_name(world_steps: int, lang_steps: int) -> str:
     if lang_steps > 0:
-        return f"EDITH v2.2 • Dual-Cortex ({world_steps:,} Earth + {lang_steps:,} Lang)"
+        return f"EDITH v2.3 • Dual-Cortex ({world_steps:,} Earth + {lang_steps:,} Lang)"
     return f"EDITH v1 • World Core ({world_steps:,} Earth steps)"
 
 
 world_brain = EDITHBrain(obs_dim=24, action_dim=7).to(DEVICE)
 world_brain.eval()
 
-lang_brain = EDITHLanguageCortex(vocab_size=8192, max_seq_len=512).to(DEVICE)
-lang_brain.eval()
+# Initialize on 'meta' device (0 bytes RAM) before streaming weights from disk
+with torch.device("meta"):
+    lang_brain = EDITHLanguageCortex(vocab_size=8192, max_seq_len=256)
 
 tokenizer: Tokenizer | None = None
 world_trained_steps = 0
@@ -66,24 +69,46 @@ if os.path.exists(TOKENIZER_PATH):
     tokenizer = Tokenizer.from_file(TOKENIZER_PATH)
 
 if os.path.exists(DEPLOY_CKPT_PATH):
-    ckpt = torch.load(DEPLOY_CKPT_PATH, map_location=DEVICE, weights_only=False)
+    ckpt = torch.load(DEPLOY_CKPT_PATH, map_location=DEVICE, mmap=True, weights_only=False)
     world_brain.load_state_dict(ckpt["world_model_state"])
     world_trained_steps = int(ckpt.get("world_steps", 0))
     symbol_stats = ckpt.get("symbol_stats", {})
 
     if "lang_model_state" in ckpt:
-        lang_state = {k: v.float() for k, v in ckpt["lang_model_state"].items()}
-        lang_brain.load_state_dict(lang_state)
-        lang_trained_steps = int(ckpt.get("lang_steps", 0))
-        del lang_state
+        raw_lang = ckpt["lang_model_state"]
+        for name, _ in list(lang_brain.named_parameters()):
+            if name in raw_lang:
+                tensor_cpu = raw_lang[name].detach().to(device=DEVICE, dtype=torch.float32)
+                parts = name.split(".")
+                mod = lang_brain
+                for p in parts[:-1]:
+                    mod = getattr(mod, p)
+                setattr(mod, parts[-1], torch.nn.Parameter(tensor_cpu, requires_grad=False))
 
-        # Quantize linear layers to INT8 to fit safely inside Render's 512 MB RAM cap
-        lang_brain = torch.ao.quantization.quantize_dynamic(
-            lang_brain, {torch.nn.Linear}, dtype=torch.qint8
-        )
+        # Share embedding and output projection weights to save ~17 MB RAM
+        lang_brain.tok_emb.weight = lang_brain.lm_head.weight
+        cos, sin = precompute_rope_freqs(512 // 8, 256 + 8)
+        lang_brain.rope_cos = cos.to(DEVICE)
+        lang_brain.rope_sin = sin.to(DEVICE)
+        lang_trained_steps = int(ckpt.get("lang_steps", 0))
+        del raw_lang
 
     del ckpt
     gc.collect()
+
+    if lang_trained_steps > 0:
+        # Quantize one Transformer block at a time so peak RAM never spikes
+        for i in range(len(lang_brain.blocks)):
+            lang_brain.blocks[i] = torch.ao.quantization.quantize_dynamic(
+                lang_brain.blocks[i], {torch.nn.Linear}, dtype=torch.qint8
+            )
+            gc.collect()
+        lang_brain.world_bridge = torch.ao.quantization.quantize_dynamic(
+            lang_brain.world_bridge, {torch.nn.Linear}, dtype=torch.qint8
+        )
+        gc.collect()
+
+lang_brain.eval()
 
 SESSION_MEMORY: dict[str, torch.Tensor] = {}
 
@@ -122,6 +147,8 @@ def inspect_attachment(filename: str, content_type: str, raw_bytes: bytes) -> tu
     obs = [0.65] * 24
 
     if content_type.startswith("image/") or ext in {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}:
+        from PIL import Image, ImageStat
+
         img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
         w, h = img.size
         stat = ImageStat.Stat(img)
@@ -150,10 +177,15 @@ def inspect_attachment(filename: str, content_type: str, raw_bytes: bytes) -> tu
         return summary, obs
 
     if content_type.startswith("video/") or ext in {".mp4", ".mov", ".webm", ".avi", ".mkv"}:
-        arr = np.frombuffer(raw_bytes[:512_000], dtype=np.uint8).astype(np.float32) / 255.0
-        temporal_variance = float(np.std(arr)) if arr.size > 0 else 0.25
-        mean_signal = float(np.mean(arr)) if arr.size > 0 else 0.50
-        obs[0] = round(mean_signal, 3)
+        sample = raw_bytes[:65_536]
+        if sample:
+            mean_val = sum(sample) / (len(sample) * 255.0)
+            var_val = sum(((b / 255.0) - mean_val) ** 2 for b in sample) / len(sample)
+            temporal_variance = math.sqrt(var_val)
+        else:
+            mean_val, temporal_variance = 0.5, 0.25
+
+        obs[0] = round(mean_val, 3)
         obs[4] = round(min(2.0, temporal_variance * 3.0), 3)
         obs[5] = round(min(2.0, size_kb / 2048.0), 3)
 
@@ -165,6 +197,8 @@ def inspect_attachment(filename: str, content_type: str, raw_bytes: bytes) -> tu
 
     extracted_text = ""
     if ext == ".pdf" or content_type == "application/pdf":
+        from pypdf import PdfReader
+
         reader = PdfReader(io.BytesIO(raw_bytes))
         pages = [p.extract_text() or "" for p in reader.pages[:4]]
         extracted_text = "\n".join(pages).strip()
@@ -209,8 +243,8 @@ def _generate_assistant_reply(user_prompt: str, next_hx: torch.Tensor, max_token
 
     formatted = f"<|user|>\n{user_prompt}\n<|edith|>\n"
     input_ids = torch.tensor([tokenizer.encode(formatted).ids], dtype=torch.long, device=DEVICE)
-    input_ids = input_ids[:, -220:]
-    clamped_tokens = max(16, min(max_tokens, 80))
+    input_ids = input_ids[:, -160:]
+    clamped_tokens = max(16, min(max_tokens, 64))
 
     out_ids = lang_brain.generate(
         input_ids,
@@ -272,7 +306,7 @@ def edith_chat(req: ChatRequest):
     reply_text = _generate_assistant_reply(user_prompt, next_hx, req.max_tokens, req.temperature)
     return {
         "object": "chat.completion",
-        "model": "edith-dual-cortex-v2.2",
+        "model": "edith-dual-cortex-v2.3",
         "choices": [{"index": 0, "message": {"role": "assistant", "content": reply_text}}],
         "telemetry": telemetry,
     }
@@ -304,7 +338,7 @@ async def edith_multimodal(
     reply_text = _generate_assistant_reply(enriched_prompt, next_hx, max_tokens, temperature)
     return {
         "object": "chat.completion",
-        "model": "edith-dual-cortex-v2.2",
+        "model": "edith-dual-cortex-v2.3",
         "choices": [{"index": 0, "message": {"role": "assistant", "content": reply_text}}],
         "attachments_analyzed": [s.splitlines()[0] for s in attachment_summaries],
         "telemetry": telemetry,
