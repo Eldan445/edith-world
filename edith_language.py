@@ -1,4 +1,4 @@
-import math
+﻿import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -23,7 +23,6 @@ def precompute_rope_freqs(head_dim: int, max_seq_len: int = 1024, theta: float =
 
 
 def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    # x shape: (batch, n_heads, seq_len, head_dim)
     seq_len = x.shape[2]
     cos = cos[:seq_len].unsqueeze(0).unsqueeze(0)
     sin = sin[:seq_len].unsqueeze(0).unsqueeze(0)
@@ -77,7 +76,6 @@ class TransformerBlock(nn.Module):
         self.norm1 = RMSNorm(dim)
         self.attn = CausalSelfAttention(dim, n_heads, dropout)
         self.norm2 = RMSNorm(dim)
-        # 8/3 expansion rounded to multiple of 64 for SwiGLU efficiency
         ffn_hidden = int(math.ceil((8 * dim / 3) / 64) * 64)
         self.ffn = SwiGLU(dim, ffn_hidden)
 
@@ -105,7 +103,6 @@ class EDITHLanguageCortex(nn.Module):
         super().__init__()
         self.max_seq_len = max_seq_len
         self.tok_emb = nn.Embedding(vocab_size, dim)
-        # Bridges Cortex 1's GRU hidden state into a conditioning prefix token
         self.world_bridge = nn.Sequential(
             nn.Linear(world_hidden_dim, dim),
             nn.SiLU(),
@@ -116,7 +113,7 @@ class EDITHLanguageCortex(nn.Module):
         ])
         self.norm_f = RMSNorm(dim)
         self.lm_head = nn.Linear(dim, vocab_size, bias=False)
-        self.tok_emb.weight = self.lm_head.weight  # Weight tying
+        self.lm_head.weight = self.tok_emb.weight
 
         cos, sin = precompute_rope_freqs(dim // n_heads, max_seq_len + 8)
         self.register_buffer("rope_cos", cos, persistent=False)
@@ -136,11 +133,9 @@ class EDITHLanguageCortex(nn.Module):
         world_hx: torch.Tensor | None = None,
         targets: torch.Tensor | None = None,
     ):
-        B, T = input_ids.shape
         x = self.tok_emb(input_ids)
 
         if world_hx is not None:
-            # Prepend Cortex 1's world-model state as token position 0
             world_prefix = self.world_bridge(world_hx).unsqueeze(1)
             x = torch.cat([world_prefix, x], dim=1)
 
@@ -149,7 +144,7 @@ class EDITHLanguageCortex(nn.Module):
 
         x = self.norm_f(x)
         if world_hx is not None:
-            x = x[:, 1:, :]  # Align logits with text token positions
+            x = x[:, 1:, :]
 
         logits = self.lm_head(x)
         loss = None
@@ -162,15 +157,25 @@ class EDITHLanguageCortex(nn.Module):
         self,
         input_ids: torch.Tensor,
         world_hx: torch.Tensor | None = None,
-        max_new_tokens: int = 160,
-        temperature: float = 0.7,
+        max_new_tokens: int = 120,
+        temperature: float = 0.65,
         top_k: int = 40,
+        repetition_penalty: float = 1.18,
         eos_token_id: int | None = 3,
     ) -> torch.Tensor:
         for _ in range(max_new_tokens):
             idx_cond = input_ids[:, -self.max_seq_len:]
             logits, _ = self(idx_cond, world_hx=world_hx)
-            logits = logits[:, -1, :] / max(temperature, 1e-5)
+            logits = logits[:, -1, :]
+
+            if repetition_penalty != 1.0:
+                for token_id in set(idx_cond[0].tolist()):
+                    if logits[0, token_id] < 0:
+                        logits[0, token_id] *= repetition_penalty
+                    else:
+                        logits[0, token_id] /= repetition_penalty
+
+            logits = logits / max(temperature, 1e-5)
 
             if top_k is not None:
                 v, _ = torch.topk(logits, min(top_k, logits.size(-1)))

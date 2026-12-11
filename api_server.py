@@ -56,7 +56,6 @@ def get_stage_name(world_steps: int, lang_steps: int) -> str:
 world_brain = EDITHBrain(obs_dim=24, action_dim=7).to(DEVICE)
 world_brain.eval()
 
-# Initialize on 'meta' device (0 bytes RAM) before streaming weights from disk
 with torch.device("meta"):
     lang_brain = EDITHLanguageCortex(vocab_size=8192, max_seq_len=256)
 
@@ -86,9 +85,7 @@ if os.path.exists(DEPLOY_CKPT_PATH):
                     mod = getattr(mod, p)
                 setattr(mod, parts[-1], torch.nn.Parameter(tensor_cpu, requires_grad=False))
 
-        # Tie lm_head to the loaded CPU tok_emb.weight and free the duplicate tensor
         lang_brain.lm_head.weight = lang_brain.tok_emb.weight
-        assert not any(p.is_meta for p in lang_brain.parameters()), "Meta parameter remained!"
         cos, sin = precompute_rope_freqs(512 // 8, 256 + 8)
         lang_brain.rope_cos = cos.to(DEVICE)
         lang_brain.rope_sin = sin.to(DEVICE)
@@ -99,7 +96,6 @@ if os.path.exists(DEPLOY_CKPT_PATH):
     gc.collect()
 
     if lang_trained_steps > 0:
-        # Quantize one Transformer block at a time so peak RAM never spikes
         for i in range(len(lang_brain.blocks)):
             lang_brain.blocks[i] = torch.ao.quantization.quantize_dynamic(
                 lang_brain.blocks[i], {torch.nn.Linear}, dtype=torch.qint8
@@ -239,7 +235,7 @@ def _run_world_step(session_id: str, observation: list[float]):
     return telemetry, next_hx
 
 
-def _generate_assistant_reply(user_prompt: str, next_hx: torch.Tensor, max_tokens: int = 64, temperature: float = 0.7) -> str:
+def _generate_assistant_reply(user_prompt: str, next_hx: torch.Tensor, max_tokens: int = 64, temperature: float = 0.65) -> str:
     if tokenizer is None or lang_trained_steps == 0:
         return "Language cortex offline. Check edith_v2_deploy.pt and edith_tokenizer.json."
 
@@ -254,6 +250,7 @@ def _generate_assistant_reply(user_prompt: str, next_hx: torch.Tensor, max_token
         max_new_tokens=clamped_tokens,
         temperature=temperature,
         top_k=40,
+        repetition_penalty=1.18,
         eos_token_id=3,
     )
     new_tokens = out_ids[0, input_ids.shape[1]:].tolist()
@@ -271,7 +268,7 @@ class ChatRequest(BaseModel):
     messages: list[ChatMessage]
     observation: list[float] | None = None
     max_tokens: int = 64
-    temperature: float = 0.7
+    temperature: float = 0.65
 
 
 @app.get("/")
@@ -319,7 +316,7 @@ async def edith_multimodal(
     session_id: str = Form("default"),
     prompt: str = Form("Analyze the attached media or file."),
     max_tokens: int = Form(64),
-    temperature: float = Form(0.7),
+    temperature: float = Form(0.65),
     files: list[UploadFile] = File(default=[]),
     _: str = Depends(verify_api_key),
 ):
@@ -345,4 +342,3 @@ async def edith_multimodal(
         "attachments_analyzed": [s.splitlines()[0] for s in attachment_summaries],
         "telemetry": telemetry,
     }
-
